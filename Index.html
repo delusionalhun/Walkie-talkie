@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Walkie Talkie</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js"></script>
+  <style>
+    body { user-select: none; -webkit-user-select: none; touch-action: manipulation; }
+    input { user-select: text; -webkit-user-select: text; }
+    .ptt { box-shadow: 0 8px 0 #7c2d12, 0 14px 26px rgba(0,0,0,.55); transition: transform .08s, box-shadow .08s; }
+    .ptt.on { transform: translateY(5px); box-shadow: 0 3px 0 #7c2d12, 0 0 24px rgba(249,115,22,.6); }
+  </style>
+</head>
+<body class="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4">
+  <audio id="remoteAudio" autoplay playsinline></audio>
+
+  <div class="w-full max-w-sm bg-slate-900 border border-white/10 rounded-3xl p-5 shadow-2xl flex flex-col gap-4">
+    <!-- Header -->
+    <div class="flex items-center justify-between">
+      <div class="flex items-center gap-2">
+        <span id="dot" class="w-3 h-3 rounded-full bg-slate-500"></span>
+        <span id="pill" class="text-xs font-bold tracking-wider uppercase text-slate-300">INIT...</span>
+      </div>
+      <span id="status" class="text-xs font-mono text-amber-300">STANDBY</span>
+    </div>
+
+    <!-- LCD -->
+    <div id="lcd" class="rounded-2xl p-4 bg-[#8ba379] text-[#162212] text-center border-2 border-black/40">
+      <div class="text-[11px] font-mono font-bold opacity-80">MY CODE</div>
+      <div id="myCode" class="text-4xl font-mono font-bold tracking-widest my-1">----</div>
+      <div id="info" class="text-xs font-semibold">Connecting...</div>
+    </div>
+
+    <!-- Name + Share -->
+    <div class="flex gap-2">
+      <input id="nameInput" maxlength="14" placeholder="My name" class="flex-1 min-w-0 px-3 py-2 rounded-xl bg-slate-950 border border-white/15 text-sm outline-none focus:ring-2 focus:ring-emerald-400/50" />
+      <button id="shareBtn" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold">Share</button>
+    </div>
+
+    <!-- Connect -->
+    <div class="flex gap-2">
+      <input id="friendInput" inputmode="numeric" maxlength="6" placeholder="Friend's 4-digit code" class="flex-1 min-w-0 px-3 py-2 rounded-xl bg-slate-950 border border-white/15 text-sm font-mono outline-none focus:ring-2 focus:ring-orange-400/50" />
+      <button id="connectBtn" class="px-4 py-2 rounded-xl bg-orange-600 hover:bg-orange-500 text-white text-sm font-bold">Connect</button>
+    </div>
+    <button id="discBtn" class="hidden w-full py-2 rounded-xl bg-rose-500/20 border border-rose-400/40 text-rose-300 text-xs font-bold">Disconnect</button>
+
+    <!-- Big PTT -->
+    <div class="flex flex-col items-center gap-2 py-2">
+      <button id="pttBtn" class="ptt w-36 h-36 rounded-full bg-gradient-to-br from-orange-400 to-orange-700 text-white font-bold tracking-widest text-sm uppercase flex flex-col items-center justify-center">
+        <span>Hold</span><span>To Talk</span>
+      </button>
+      <div class="flex items-center gap-2">
+        <button id="lockBtn" class="px-3 py-1 rounded-full bg-slate-800 border border-white/10 text-xs text-slate-300">Tap Mode: OFF</button>
+        <button id="pingBtn" class="px-3 py-1 rounded-full bg-slate-800 border border-white/10 text-xs text-cyan-300">Ping</button>
+      </div>
+    </div>
+
+    <!-- Volume -->
+    <div class="flex items-center gap-3 text-xs font-mono text-slate-400">
+      <span>VOL</span>
+      <input id="vol" type="range" min="0" max="100" value="85" class="flex-1 accent-orange-500" />
+      <span id="volTxt">85%</span>
+    </div>
+  </div>
+
+  <script>
+    const PREFIX = 'wt-easy-';
+    const $ = (id) => document.getElementById(id);
+    const remoteAudio = $('remoteAudio');
+    let peer, conn, call, stream, actx;
+    let myCode = String(Math.floor(1000 + Math.random() * 9000));
+    let live = false, talking = false, tapMode = false, volume = 0.85;
+
+    try { $('nameInput').value = localStorage.getItem('wt_name') || ''; } catch (e) {}
+    const myName = () => (($('nameInput').value.trim()) || myCode).toUpperCase();
+    const toId = (c) => PREFIX + String(c || '').trim().toLowerCase();
+    const toCode = (id) => String(id || '').replace(PREFIX, '').toUpperCase();
+
+    function beep(freq = 1100, dur = 0.08) {
+      try {
+        if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+        if (actx.state === 'suspended') actx.resume();
+        const o = actx.createOscillator(), g = actx.createGain();
+        o.type = 'triangle'; o.frequency.value = freq; g.gain.value = 0.08;
+        o.connect(g); g.connect(actx.destination); o.start(); o.stop(actx.currentTime + dur);
+      } catch (e) {}
+    }
+
+    function setState(pill, dotCls, info, lcdBg) {
+      $('pill').textContent = pill;
+      $('dot').className = 'w-3 h-3 rounded-full ' + dotCls;
+      if (info) $('info').textContent = info;
+      if (lcdBg) $('lcd').style.background = lcdBg;
+    }
+
+    async function getMic(muted = true) {
+      if (stream) return stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream.getAudioTracks().forEach((t) => t.enabled = !muted);
+        return stream;
+      } catch (e) {
+        setState('NO MIC', 'bg-rose-500', 'Allow microphone in Safari!', '#e8a87c');
+        return null;
+      }
+    }
+
+    function bindConn(c) {
+      conn = c;
+      conn.on('open', () => {
+        live = true;
+        $('discBtn').classList.remove('hidden');
+        $('connectBtn').disabled = true;
+        setState('LIVE', 'bg-emerald-400', 'Connected to ' + toCode(conn.peer), '#79b4a9');
+        $('status').textContent = 'LIVE';
+        beep(1250, 0.09);
+      });
+      conn.on('data', (d) => {
+        if (d.type === 'tx_start') {
+          beep(1120, 0.08); $('status').textContent = (d.from || 'FRIEND') + ' LIVE';
+          $('lcd').style.background = '#79b4a9';
+        } else if (d.type === 'tx_end') {
+          beep(920, 0.1); $('status').textContent = 'LIVE';
+        } else if (d.type === 'ping') {
+          beep(1600, 0.1); setTimeout(() => beep(1950, 0.12), 130);
+          $('status').textContent = 'PING!';
+          setTimeout(() => { if (!talking) $('status').textContent = live ? 'LIVE' : 'STANDBY'; }, 1000);
+        }
+      });
+      conn.on('close', disconnect);
+    }
+
+    function bindCall(mc) {
+      call = mc;
+      call.on('stream', (s) => {
+        remoteAudio.srcObject = s;
+        remoteAudio.volume = volume;
+        remoteAudio.play().catch(() => {});
+      });
+    }
+
+    function disconnect() {
+      if (conn) { try { conn.close(); } catch (e) {} conn = null; }
+      if (call) { try { call.close(); } catch (e) {} call = null; }
+      live = false; talking = false; remoteAudio.srcObject = null;
+      if (stream) stream.getAudioTracks().forEach((t) => t.enabled = false);
+      $('discBtn').classList.add('hidden');
+      $('connectBtn').disabled = false;
+      $('status').textContent = 'STANDBY';
+      setState(peer && peer.open ? 'READY' : 'OFFLINE', peer && peer.open ? 'bg-amber-400' : 'bg-rose-500', 'Disconnected', '#8ba379');
+    }
+
+    async function connectTo(raw) {
+      const code = String(raw || '').trim();
+      if (!code || !peer || !peer.open) return;
+      if (toId(code) === peer.id) { $('info').textContent = "That's your own code!"; return; }
+      setState('LINKING', 'bg-cyan-400', 'Calling ' + code + '...');
+      const ms = await getMic(true);
+      bindConn(peer.connect(toId(code), { reliable: true }));
+      if (ms) bindCall(peer.call(toId(code), ms));
+    }
+
+    function initPeer() {
+      if (typeof Peer === 'undefined') { setState('OFFLINE', 'bg-rose-500', 'Network blocked'); return; }
+      $('myCode').textContent = myCode;
+      peer = new Peer(toId(myCode), { debug: 0 });
+      peer.on('open', () => {
+        setState('READY', 'bg-amber-400', 'Share your code or link!');
+        const j = new URLSearchParams(location.search).get('join');
+        if (j && j !== myCode) { $('friendInput').value = j; connectTo(j); }
+      });
+      peer.on('connection', bindConn);
+      peer.on('call', async (c) => {
+        const ms = await getMic(true);
+        c.answer(ms || undefined);
+        bindCall(c);
+      });
+      peer.on('error', (err) => {
+        if (err.type === 'unavailable-id') { myCode = String(Math.floor(1000 + Math.random() * 9000)); peer.destroy(); initPeer(); return; }
+        if (err.type === 'peer-unavailable') { setState('READY', 'bg-amber-400', 'Code not online right now'); return; }
+        setState('OFFLINE', 'bg-rose-500', 'Check internet / refresh');
+      });
+    }
+
+    async function startTalk() {
+      if (talking) return;
+      talking = true; $('pttBtn').classList.add('on'); beep(1150, 0.07);
+      $('status').textContent = 'TALKING'; $('lcd').style.background = '#e8a87c';
+      if (live && conn && conn.open) {
+        const ms = await getMic(false);
+        if (ms) ms.getAudioTracks().forEach((t) => t.enabled = true);
+        conn.send({ type: 'tx_start', from: myName() });
+      }
+    }
+
+    function stopTalk() {
+      if (!talking) return;
+      talking = false; $('pttBtn').classList.remove('on'); beep(900, 0.1);
+      if (stream) stream.getAudioTracks().forEach((t) => t.enabled = false);
+      if (live && conn && conn.open) conn.send({ type: 'tx_end', from: myName() });
+      $('status').textContent = live ? 'LIVE' : 'STANDBY';
+      $('lcd').style.background = live ? '#79b4a9' : '#8ba379';
+    }
+
+    $('pttBtn').addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      if (tapMode) { talking ? stopTalk() : startTalk(); return; }
+      $('pttBtn').setPointerCapture(e.pointerId); startTalk();
+    });
+    $('pttBtn').addEventListener('pointerup', () => { if (!tapMode) stopTalk(); });
+    $('pttBtn').addEventListener('pointercancel', () => { if (!tapMode) stopTalk(); });
+    $('lockBtn').addEventListener('click', () => {
+      tapMode = !tapMode;
+      $('lockBtn').textContent = tapMode ? 'Tap Mode: ON' : 'Tap Mode: OFF';
+      $('pttBtn').innerHTML = tapMode ? '<span>Tap</span><span>To Talk</span>' : '<span>Hold</span><span>To Talk</span>';
+      if (!tapMode && talking) stopTalk();
+    });
+    $('pingBtn').addEventListener('click', () => {
+      beep(1550, 0.09); setTimeout(() => beep(1950, 0.1), 120);
+      if (live && conn && conn.open) conn.send({ type: 'ping' });
+    });
+    $('connectBtn').addEventListener('click', () => connectTo($('friendInput').value));
+    $('discBtn').addEventListener('click', disconnect);
+    $('vol').addEventListener('input', () => {
+      volume = Number($('vol').value) / 100;
+      $('volTxt').textContent = $('vol').value + '%';
+      remoteAudio.volume = volume;
+    });
+    $('nameInput').addEventListener('input', () => { try { localStorage.setItem('wt_name', $('nameInput').value); } catch (e) {} });
+    $('shareBtn').addEventListener('click', async () => {
+      const url = location.href.split('?')[0] + '?join=' + encodeURIComponent(myCode);
+      if (navigator.share) { try { await navigator.share({ title: 'Walkie Talkie', text: 'Code: ' + myCode, url }); return; } catch (e) {} }
+      try { await navigator.clipboard.writeText(url); } catch (e) {}
+      $('info').textContent = 'Link copied!';
+    });
+
+    initPeer();
+  </script>
+</body>
+</html>
